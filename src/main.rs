@@ -1,164 +1,119 @@
-//! SigmaOS-systemd-watchdog — CLI over the persistent watchdog store.
+//! SigmaOS-systemd-watchdog — watchdog CLI.
 //!
 //! Commands:
-//!   watchdog add <id> <name> [kind] [detail]
-//!   watchdog list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   status               device presence + sysfs info + systemd.conf
+//!   devices              list watchdog devices
+//!   config               show systemd.conf watchdog settings
+//!   keepalive [n]        ping n times (default: use configured timeout/2,
+//!                        3 pings) then magic-close
+//!   run [interval_ms]    keepalive loop (Ctrl-C to stop; magic-close on exit)
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_SYSTEMD_WATCHDOG_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/systemd-watchdog.db`.
+//! Env: SIGMAOS_WATCHDOG_DEV, SIGMAOS_SYSTEMD_CONF, SIGMAOS_SYSFS_WATCHDOG.
 
-use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use systemd_watchdog::{Event, SystemdWatchdog, Watchdog};
+use systemd_watchdog::{
+    device_identity, device_present, device_timeout, list_devices, load_manager_config,
+    ping_interval, run_keepalive, Watchdog,
+};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-systemd-watchdog: {msg}");
-    ExitCode::FAILURE
+    ExitCode::from(1)
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-systemd-watchdog [--store PATH] <command>\n\
-         \n\
-         commands:\n\
-         \x20 watchdog add <id> <name> [kind] [detail]\n\
-         \x20 watchdog list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
-    );
-    std::process::exit(2);
-}
-
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_SYSTEMD_WATCHDOG_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/systemd-watchdog.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/systemd-watchdog.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("systemd-watchdog.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
-        }
-    }
-    Ok((path, rest))
-}
-
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn usage() -> ExitCode {
+    eprintln!("usage: sigmaos-systemd-watchdog <status|devices|config|keepalive|run> ...");
+    ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
-    }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let Some(cmd) = args.first() else {
+        return usage();
     };
-    let mut store = match SystemdWatchdog::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
-
-    let mut dirty = false;
-    match cmd {
-        "watchdog" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_watchdog(Watchdog {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
+    match cmd.as_str() {
+        "status" => {
+            println!("device present: {}", device_present());
+            for d in list_devices() {
+                println!(
+                    "  {}: identity={:?} timeout={:?}s",
+                    d,
+                    device_identity(&d),
+                    device_timeout(&d)
+                );
             }
-            Some("list") => {
-                for it in store.watchdogs() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
+            match load_manager_config() {
+                Ok(c) => {
+                    println!("runtime_watchdog_sec: {:?}", c.runtime_watchdog_sec);
+                    println!("shutdown_watchdog_sec: {:?}", c.shutdown_watchdog_sec);
                 }
+                Err(e) => println!("systemd.conf: {e}"),
             }
-            _ => usage(),
+            ExitCode::SUCCESS
+        }
+        "devices" => {
+            for d in list_devices() {
+                println!("{d}\t{:?}\t{:?}", device_identity(&d), device_timeout(&d));
+            }
+            ExitCode::SUCCESS
+        }
+        "config" => match load_manager_config() {
+            Ok(c) => {
+                println!("RuntimeWatchdogSec={:?}", c.runtime_watchdog_sec);
+                println!("ShutdownWatchdogSec={:?}", c.shutdown_watchdog_sec);
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
         },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "keepalive" => {
+            let n: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+            let timeout = load_manager_config()
+                .ok()
+                .and_then(|c| c.runtime_watchdog_sec)
+                .unwrap_or(60);
+            let interval = ping_interval(Duration::from_secs(timeout));
+            let dev_path = systemd_watchdog_dev();
+            let mut w = match Watchdog::open(&dev_path, Duration::from_secs(timeout)) {
+                Ok(w) => w,
+                Err(e) => return fail(format!("open {}: {e}", dev_path.display())),
+            };
+            match run_keepalive(&mut w, interval, n) {
+                Ok(count) => {
+                    println!(
+                        "sent {count} keepalives (interval {}ms)",
+                        interval.as_millis()
+                    );
+                    if let Err(e) = w.magic_close() {
+                        eprintln!("magic-close failed: {e}");
+                    }
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
+        }
+        "run" => {
+            let interval_ms: u64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(5000);
+            let dev_path = systemd_watchdog_dev();
+            let mut w = match Watchdog::open(&dev_path, Duration::from_secs(60)) {
+                Ok(w) => w,
+                Err(e) => return fail(format!("open {}: {e}", dev_path.display())),
+            };
+            println!("keepalive every {interval_ms}ms — Ctrl-C to stop");
+            let r = run_keepalive(&mut w, Duration::from_millis(interval_ms), 0);
+            let _ = w.magic_close();
+            match r {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
             }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("watchdogs: {}", store.watchdog_count());
-            println!("events: {}", store.event_count());
         }
         _ => usage(),
     }
+}
 
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
+fn systemd_watchdog_dev() -> std::path::PathBuf {
+    std::env::var("SIGMAOS_WATCHDOG_DEV")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("/dev/watchdog"))
 }
