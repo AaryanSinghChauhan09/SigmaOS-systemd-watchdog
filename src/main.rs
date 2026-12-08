@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-systemd-watchdog — watchdog CLI.
 //!
 //! Commands:
