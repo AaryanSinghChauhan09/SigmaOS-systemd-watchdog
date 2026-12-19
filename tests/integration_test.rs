@@ -1,10 +1,12 @@
-// Integration test for SigmaOS-systemd-watchdog
-// Verifies the crate builds and links as a dependency.
-#![allow(unused_imports)]
+// SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 
-use systemd_watchdog as _;
+use systemd_watchdog::device_present;
 
 #[test]
-fn crate_links_and_runs() {
-    assert_eq!(2 + 2, 4);
+fn device_present_returns_bool_without_panicking() {
+    // Arrange & Act
+    let _present: bool = device_present();
+
+    // Assert — query succeeds cleanly regardless of host hardware
 }
