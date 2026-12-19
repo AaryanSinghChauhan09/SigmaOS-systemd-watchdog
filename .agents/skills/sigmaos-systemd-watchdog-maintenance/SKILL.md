@@ -1,6 +1,6 @@
 ---
 name: sigmaos-systemd-watchdog-maintenance
-description: Maintain SigmaOS-systemd-watchdog (system): systemd watchdog
+description: "Maintain SigmaOS-systemd-watchdog (system): systemd watchdog"
 ---
 
 # SigmaOS-systemd-watchdog Maintenance & Parity Skill
