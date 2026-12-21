@@ -7,7 +7,7 @@ description = "systemd watchdog"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-systemd-watchdog"]
 depends_on = []
 
 [maturity]
