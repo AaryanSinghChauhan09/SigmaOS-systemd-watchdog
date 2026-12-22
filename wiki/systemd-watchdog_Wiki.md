@@ -4,7 +4,7 @@ systemd watchdog
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-systemd-watchdog`
 - **Maturity:** Implemented
 - **Language:** rust
 
